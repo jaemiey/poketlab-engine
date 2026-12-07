@@ -1,0 +1,53 @@
+# Builds the PoketLab engine image (Ubuntu 24.04 + nginx, PHP, MariaDB, Node.js, PM2, cloudflared)
+# on GitHub's arm64 runner and publishes it as a release: engine-v<version>.
+# Run it: Actions → "Engine image" → Run workflow (or push a tag engine-v20261210).
+name: Engine image
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Image version (e.g. 20261210). Empty = today's date."
+        required: false
+  push:
+    tags: ["engine-v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Version
+        id: v
+        run: |
+          V="${{ github.event.inputs.version }}"
+          [ -n "$V" ] || V="${GITHUB_REF_NAME#engine-v}"
+          [[ "$V" =~ ^[0-9]{6,12}$ ]] || V="$(date -u +%Y%m%d)"
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+      - name: Build image in a clean Ubuntu 24.04
+        run: |
+          docker run --rm -e ENGINE_VERSION=${{ steps.v.outputs.version }} -v "$PWD:/src" ubuntu:24.04 \
+            bash /src/engine-image/build.sh /src/dist
+          sudo chown -R "$(id -u)" dist
+      - name: Manifest
+        run: |
+          V=${{ steps.v.outputs.version }}; A=${{ matrix.arch }}
+          F="poketlab-engine-$A-v$V.tar.gz"
+          SHA=$(cut -d' ' -f1 "dist/$F.sha256"); SIZE=$(stat -c %s "dist/$F")
+          URL="https://github.com/${{ github.repository }}/releases/download/engine-v$V/$F"
+          jq -n --arg v "$V" --arg u "$URL" --arg s "$SHA" --argjson n "$SIZE" --arg a "$A" \
+            '{($a): {version: $v, url: $u, sha256: $s, size: $n}}' > "dist/engine-$A.json"
+          cat "dist/engine-$A.json"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V=${{ steps.v.outputs.version }}
+          gh release view "engine-v$V" >/dev/null 2>&1 || gh release create "engine-v$V" --latest=false --title "PoketLab engine v$V" \
+            --notes "Ubuntu 24.04 + nginx, PHP, MariaDB, Node.js, PM2, cloudflared for the PoketLab built-in engine. Ubuntu packages keep their own licenses; sources: https://launchpad.net/ubuntu (and the package source archives)."
+          gh release upload "engine-v$V" dist/* --clobber
