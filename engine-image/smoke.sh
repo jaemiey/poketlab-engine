@@ -7,7 +7,7 @@ set -euo pipefail
 export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin UV_USE_IO_URING=0
 fail() { echo "SMOKE FAIL: $*" >&2; exit 1; }
 ok() { echo "ok  $*"; }
-T=$(mktemp -d)
+T=$(mktemp -d); chmod 755 "$T"   # nginx workers must be able to read it
 PIDS=()
 cleanup() { rc=$?; for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done; wait 2>/dev/null || true; exit "$rc"; }
 trap cleanup EXIT
@@ -55,7 +55,7 @@ cat > "$T/www/index.php" <<EOF
 echo 'smoke-ok ' . \$d->query('SELECT 40+2')->fetchColumn() . ' ' . PHP_VERSION;
 EOF
 cat > "$T/nginx.conf" <<EOF
-pid $T/nginx.pid; error_log $T/nginx.err; daemon off;
+user root; pid $T/nginx.pid; error_log $T/nginx.err; daemon off;
 events {}
 http { access_log off;
   server { listen 127.0.0.1:8199; root $T/www; index index.php;
