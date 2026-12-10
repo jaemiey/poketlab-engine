@@ -1,8 +1,18 @@
 # Builds the PoketLab engine image (Ubuntu 24.04 + nginx, PHP, MariaDB, Node.js, PM2, cloudflared)
 # on GitHub's arm64 runner and publishes it as a release: engine-v<version>.
-# Run it: Actions → "Engine image" → Run workflow (or push a tag engine-v20261210).
+#
+# Three ways it runs:
+#  - Every day (schedule): "check" looks for newer packages than the last image (Ubuntu security/updates,
+#    PHP PPA, Node.js 22, PM2, cloudflared). Only if something changed: build, smoke test, and publish as a
+#    PRE-release. Pre-releases are not "latest", so no phone gets it until you promote it
+#    (engine.json on poketlab.dev, or edit the release on GitHub and untick "pre-release").
+#  - Actions → "Engine image" → Run workflow: always builds, normal release (as before).
+#  - Push a tag engine-v20261210: same as Run workflow.
+# A failed check, build or smoke test publishes nothing; GitHub emails you about the failed run.
 name: Engine image
 on:
+  schedule:
+    - cron: "17 3 * * *"          # daily 03:17 UTC (11:17 MYT)
   workflow_dispatch:
     inputs:
       version:
@@ -12,42 +22,118 @@ on:
     tags: ["engine-v*"]
 permissions:
   contents: write
+concurrency:
+  group: engine-image
+  cancel-in-progress: false
+env:
+  ARCH: arm64
 jobs:
+  check:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      changed: ${{ steps.cmp.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package list of the last image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p dist old; : > old/packages-$ARCH.txt
+          # newest release (pre-releases included) that carries a package list
+          T=$(gh api "repos/${{ github.repository }}/releases?per_page=20" \
+                --jq "[.[] | select(any(.assets[]; .name == \"packages-$ARCH.txt\"))][0].tag_name // empty")
+          if [ -n "$T" ]; then
+            gh release download "$T" -p "packages-$ARCH.txt" -D old --clobber
+            echo "last image: $T ($(wc -l < old/packages-$ARCH.txt) packages)"
+          else
+            echo "no earlier image with a package list: this run builds one"
+          fi
+      - name: Anything newer?
+        id: cmp
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          docker run --rm -e GH_TOKEN -v "$PWD:/src" ubuntu:24.04 \
+            bash /src/engine-image/check.sh /src/old/packages-$ARCH.txt /src/dist/changes.txt
+          sudo chown -R "$(id -u)" dist
+          if [ -s dist/changes.txt ]; then echo "changed=true" >> "$GITHUB_OUTPUT"; else echo "changed=false" >> "$GITHUB_OUTPUT"; fi
+          { echo "### Engine image check"; echo; if [ -s dist/changes.txt ]; then echo '```'; cat dist/changes.txt; echo '```'; else echo "Nothing new."; fi; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: steps.cmp.outputs.changed == 'true'
+        with:
+          name: changes
+          path: dist/changes.txt
+      - name: Keep the schedule alive
+        # GitHub turns off scheduled workflows after 60 days without repository activity
+        run: |
+          LAST=$(git log -1 --format=%ct); NOW=$(date +%s)
+          if [ $(( (NOW - LAST) / 86400 )) -ge 45 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep the daily engine check running"
+            git push
+          fi
+
   build:
-    strategy:
-      matrix:
-        include:
-          - arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
+    needs: check
+    if: always() && (needs.check.result == 'skipped' || needs.check.outputs.changed == 'true')
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - name: Version
         id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           V="${{ github.event.inputs.version }}"
-          [ -n "$V" ] || V="${GITHUB_REF_NAME#engine-v}"
+          [ -n "$V" ] || { [ "${{ github.ref_type }}" = tag ] && V="${GITHUB_REF_NAME#engine-v}"; } || true
           [[ "$V" =~ ^[0-9]{6,12}$ ]] || V="$(date -u +%Y%m%d)"
+          # a scheduled build on a day that already has a release gets the hour too (20261210 -> 2026121003)
+          if [ "${{ github.event_name }}" = schedule ] && gh release view "engine-v$V" >/dev/null 2>&1; then V="$(date -u +%Y%m%d%H)"; fi
           echo "version=$V" >> "$GITHUB_OUTPUT"
+      - uses: actions/download-artifact@v4
+        if: github.event_name == 'schedule'
+        with:
+          name: changes
+          path: changes
       - name: Build image in a clean Ubuntu 24.04
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          docker run --rm -e ENGINE_VERSION=${{ steps.v.outputs.version }} -v "$PWD:/src" ubuntu:24.04 \
+          docker pull ubuntu:24.04
+          docker run --rm -e GH_TOKEN -e ENGINE_VERSION=${{ steps.v.outputs.version }} -v "$PWD:/src" ubuntu:24.04 \
             bash /src/engine-image/build.sh /src/dist
           sudo chown -R "$(id -u)" dist
+      - name: Smoke test the finished image
+        run: |
+          F="dist/poketlab-engine-$ARCH-v${{ steps.v.outputs.version }}.tar.gz"
+          docker import "$F" pl-engine:test
+          docker run --rm -v "$PWD/engine-image:/t:ro" pl-engine:test bash /t/smoke.sh
       - name: Manifest
         run: |
-          V=${{ steps.v.outputs.version }}; A=${{ matrix.arch }}
+          V=${{ steps.v.outputs.version }}; A=$ARCH
           F="poketlab-engine-$A-v$V.tar.gz"
           SHA=$(cut -d' ' -f1 "dist/$F.sha256"); SIZE=$(stat -c %s "dist/$F")
           URL="https://github.com/${{ github.repository }}/releases/download/engine-v$V/$F"
           jq -n --arg v "$V" --arg u "$URL" --arg s "$SHA" --argjson n "$SIZE" --arg a "$A" \
             '{($a): {version: $v, url: $u, sha256: $s, size: $n}}' > "dist/engine-$A.json"
           cat "dist/engine-$A.json"
+          [ -f changes/changes.txt ] && cp changes/changes.txt dist/changes.txt || true
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           V=${{ steps.v.outputs.version }}
-          gh release view "engine-v$V" >/dev/null 2>&1 || gh release create "engine-v$V" --latest=false --title "PoketLab engine v$V" \
-            --notes "Ubuntu 24.04 + nginx, PHP, MariaDB, Node.js, PM2, cloudflared for the PoketLab built-in engine. Ubuntu packages keep their own licenses; sources: https://launchpad.net/ubuntu (and the package source archives)."
+          {
+            echo "Ubuntu 24.04 + nginx, PHP, MariaDB, Node.js, PM2, cloudflared for the PoketLab built-in engine."
+            echo "Ubuntu packages keep their own licenses; sources: https://launchpad.net/ubuntu (and the package source archives)."
+            if [ -f dist/changes.txt ]; then
+              echo; echo "**Automatic rebuild** (newer packages than the last image). Pre-release until promoted."
+              echo; echo '```'; head -n 200 dist/changes.txt; echo '```'
+            fi
+          } > notes.md
+          PRE=(); [ "${{ github.event_name }}" = schedule ] && PRE=(--prerelease)
+          gh release view "engine-v$V" >/dev/null 2>&1 || gh release create "engine-v$V" "${PRE[@]}" --latest=false \
+            --title "PoketLab engine v$V" --notes-file notes.md
           gh release upload "engine-v$V" dist/* --clobber
